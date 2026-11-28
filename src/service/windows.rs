@@ -497,6 +497,13 @@ impl WindowsService {
         Ok(())
     }
 
+    /// Grant the service account access to an installed identity file.
+    pub(crate) fn grant_service_access(path: &Path) -> anyhow::Result<()> {
+        let service_sid = Self::lookup_service_sid()?;
+        Self::apply_service_permissions(path, &service_sid)
+            .with_context(|| format!("failed to set service permissions on {}", path.display()))
+    }
+
     fn start_service(service: &WinService) -> anyhow::Result<()> {
         match service.start::<&OsStr>(&[]) {
             Ok(()) => Ok(()),

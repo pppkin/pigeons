@@ -5,7 +5,10 @@ use std::{
     process::Command,
 };
 
+use iroh::SecretKey;
 use tokio::fs;
+
+use crate::ssh;
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -31,6 +34,11 @@ pub struct ServiceParams {
     pub ssh_port: u16,
     pub relay_url: Vec<String>,
     pub binary_path: PathBuf,
+    /// Optional roost identity to install for the service.
+    ///
+    /// The key is copied into the service account's identity location at
+    /// install time, so the service keeps using it on every start.
+    pub secret_key: Option<SecretKey>,
 }
 
 /// Discover the absolute path of the currently-running pigeons binary and
@@ -87,6 +95,11 @@ pub async fn install(service_params: ServiceParams) -> anyhow::Result<()> {
         env::consts::OS,
         service_params.ssh_port
     );
+
+    if let Some(secret_key) = &service_params.secret_key {
+        install_identity(secret_key).await?;
+    }
+
     match env::consts::OS {
         #[cfg(target_os = "linux")]
         "linux" => LinuxService::install(service_params).await,
@@ -96,6 +109,37 @@ pub async fn install(service_params: ServiceParams) -> anyhow::Result<()> {
         "windows" => WindowsService::install(service_params).await,
         _ => anyhow::bail!("service mode is only supported on linux, macos, and windows"),
     }
+}
+
+/// Install the supplied key as the identity the service's roost reads on startup.
+#[cfg(unix)]
+async fn install_identity(secret_key: &SecretKey) -> anyhow::Result<()> {
+    let ssh_dir = ssh::home_ssh_dir()?;
+    tracing::info!(
+        ssh_dir = %ssh_dir.display(),
+        "installing supplied roost key for service"
+    );
+    ssh::write_identity(ssh_dir, secret_key).await
+}
+
+#[cfg(target_os = "windows")]
+async fn install_identity(secret_key: &SecretKey) -> anyhow::Result<()> {
+    let ssh_dir = PathBuf::from(windows::WindowsService::SERVICE_SSH_DIR);
+    tracing::info!(
+        ssh_dir = %ssh_dir.display(),
+        "installing supplied roost key for service"
+    );
+    ssh::write_identity(ssh_dir.clone(), secret_key).await?;
+    // The service runs under its own account, which needs access to both files.
+    for name in ["pigeons_ed25519", "pigeons_ed25519.pub"] {
+        windows::WindowsService::grant_service_access(&ssh_dir.join(name))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, target_os = "windows")))]
+async fn install_identity(_secret_key: &SecretKey) -> anyhow::Result<()> {
+    anyhow::bail!("service mode is only supported on linux, macos, and windows")
 }
 
 pub async fn uninstall() -> anyhow::Result<()> {

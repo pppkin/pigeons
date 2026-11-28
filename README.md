@@ -79,6 +79,19 @@ somewhere other than 22:
 > pigeons roost --ephemeral --ssh-port 2222
 ```
 
+To keep the same address across machines or after losing `~/.ssh`, back up the
+`pigeons_ed25519` file and pass it to `--secret-key`. The file holds a
+z32-encoded iroh secret key; the `.pub` file is optional and is regenerated from
+the private key:
+
+```bash
+> pigeons roost --secret-key /path/to/pigeons_ed25519
+```
+
+The secret key is the identity: anyone who can read it can impersonate the
+roost, so keep the backup private. `--secret-key` and `--ephemeral` cannot be
+combined.
+
 ### Client
 
 Add a pigeon route, which writes an entry into your SSH config:
@@ -101,10 +114,26 @@ Install pigeons as a system service for always-on access. Supported on Linux
 
 ```bash
 > pigeons service install                   # default SSH port 22
+> pigeons service install --ssh-port 2222   # custom SSH port
 > pigeons service status                    # check if the service is running
 > pigeons service log                       # view service logs
 > pigeons service uninstall                 # remove the service
 ```
+
+To keep a known roost address across service reinstalls, supply the keypair at
+install time:
+
+```bash
+> pigeons service install --secret-key /path/to/pigeons_ed25519
+```
+
+The key must be a z32-encoded iroh secret key in the same format as
+`~/.ssh/pigeons_ed25519`. It is validated, then copied into the service
+account's identity location before the service starts, so the service reuses
+that address on every start. This differs from `roost --secret-key`, which
+reads the given path at runtime; here the path is only an installation source.
+Keep the original file private, since anyone holding it can impersonate the
+roost. Omitting `--secret-key` leaves an existing service identity untouched.
 
 ### Rust Library
 
@@ -155,6 +184,7 @@ machine-wide config yourself.
 # Server
 > pigeons roost                             # start a roost (persistent keys by default)
 > pigeons roost --ephemeral                 # throwaway identity
+> pigeons roost --secret-key <PATH>         # use a specific iroh secret key file
 > pigeons roost --ssh-port 2222             # custom SSH port
 
 # Client
@@ -167,6 +197,7 @@ machine-wide config yourself.
 # Service
 > pigeons service install                   # install as system service
 > pigeons service install --ssh-port 2222   # with custom SSH port
+> pigeons service install --secret-key <PATH> # install a specific roost keypair
 > pigeons service status                    # check service status
 > pigeons service log                       # view service logs
 > pigeons service restart                   # restart the running service

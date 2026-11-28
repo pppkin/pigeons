@@ -14,6 +14,12 @@ pub fn home_ssh_dir() -> anyhow::Result<PathBuf> {
     Ok(distro_home.join(".ssh"))
 }
 
+/// Loads the roost's secret key from `ssh_dir`, or generates one if there is none.
+///
+/// The secret key file is the source of truth for the roost's identity: a
+/// missing or mismatched public key file is rewritten from it rather than
+/// replacing the identity. A new key is generated only when there is no secret
+/// key file.
 pub async fn dot_ssh_secret_key(ssh_dir: PathBuf) -> anyhow::Result<SecretKey> {
     let pub_key = ssh_dir.join("pigeons_ed25519.pub");
     let priv_key = ssh_dir.join("pigeons_ed25519");
@@ -23,23 +29,46 @@ pub async fn dot_ssh_secret_key(ssh_dir: PathBuf) -> anyhow::Result<SecretKey> {
         fs::create_dir_all(&ssh_dir).await?;
     }
 
-    if pub_key.exists() && priv_key.exists() {
-        tracing::debug!("loading existing keys from {}", ssh_dir.display());
-        let secret_key = fs::read(&priv_key)
-            .await
-            .with_context(|| format!("failed to read secret key from {}", priv_key.display()))?;
-        Ok(decode_secret_key(&secret_key)
-            .with_context(|| format!("failed to load secret key from {}", priv_key.display()))?)
+    let secret_key = if priv_key.exists() {
+        tracing::debug!("loading existing key from {}", priv_key.display());
+        secret_key_from_file(&priv_key).await?
     } else {
-        tracing::info!("generating new keys in {}", ssh_dir.display());
+        tracing::info!("generating new key in {}", ssh_dir.display());
         let secret_key = SecretKey::generate();
-        let public_key = secret_key.public();
-
-        fs::write(&pub_key, z32::encode(public_key.as_bytes())).await?;
+        // Written first: once it exists, the identity survives a crash before
+        // the public key file is written.
         write_secret_key(&priv_key, &z32::encode(&secret_key.to_bytes())).await?;
+        secret_key
+    };
 
-        Ok(secret_key)
+    let expected_pub = z32::encode(secret_key.public().as_bytes());
+    let current_pub = fs::read_to_string(&pub_key).await.ok();
+    if current_pub.as_deref().map(str::trim) != Some(expected_pub.as_str()) {
+        if current_pub.is_some() {
+            tracing::warn!(
+                "{} does not match the secret key, rewriting it",
+                pub_key.display()
+            );
+        }
+        fs::write(&pub_key, &expected_pub)
+            .await
+            .with_context(|| format!("failed to write {}", pub_key.display()))?;
     }
+
+    Ok(secret_key)
+}
+
+/// Read a z32-encoded iroh secret key from `path`.
+///
+/// This is the same format as the `pigeons_ed25519` file managed by
+/// [`dot_ssh_secret_key`], so an existing identity can be imported or restored
+/// by pointing this at a copy of that file.
+pub async fn secret_key_from_file(path: &Path) -> anyhow::Result<SecretKey> {
+    let encoded = fs::read(path)
+        .await
+        .with_context(|| format!("failed to read secret key from {}", path.display()))?;
+    decode_secret_key(&encoded)
+        .with_context(|| format!("failed to load secret key from {}", path.display()))
 }
 
 /// Write the secret key, readable only by its owner on unix.
@@ -50,6 +79,8 @@ pub async fn dot_ssh_secret_key(ssh_dir: PathBuf) -> anyhow::Result<SecretKey> {
 async fn write_secret_key(path: &Path, encoded: &str) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
+        use std::{fs::Permissions, os::unix::fs::PermissionsExt};
+
         use tokio::io::AsyncWriteExt as _;
 
         // `mode` is an inherent method on tokio's unix OpenOptions.
@@ -71,6 +102,11 @@ async fn write_secret_key(path: &Path, encoded: &str) -> anyhow::Result<()> {
         file.sync_all()
             .await
             .with_context(|| format!("failed to flush {}", path.display()))?;
+        // `mode` only applies on creation; an existing key file may have
+        // looser permissions from an older install.
+        fs::set_permissions(path, Permissions::from_mode(0o600))
+            .await
+            .with_context(|| format!("failed to set permissions on {}", path.display()))?;
     }
     #[cfg(not(unix))]
     {
@@ -78,6 +114,26 @@ async fn write_secret_key(path: &Path, encoded: &str) -> anyhow::Result<()> {
             .await
             .with_context(|| format!("failed to write {}", path.display()))?;
     }
+    Ok(())
+}
+
+/// Replace the roost identity in `ssh_dir` with `secret_key`.
+///
+/// Service installation uses this to put the user-supplied key where the
+/// service's `roost` process will read it on startup.
+pub(crate) async fn write_identity(ssh_dir: PathBuf, secret_key: &SecretKey) -> anyhow::Result<()> {
+    if !ssh_dir.exists() {
+        fs::create_dir_all(&ssh_dir)
+            .await
+            .with_context(|| format!("failed to create {}", ssh_dir.display()))?;
+    }
+
+    let priv_key = ssh_dir.join("pigeons_ed25519");
+    let pub_key = ssh_dir.join("pigeons_ed25519.pub");
+    write_secret_key(&priv_key, &z32::encode(&secret_key.to_bytes())).await?;
+    fs::write(&pub_key, z32::encode(secret_key.public().as_bytes()))
+        .await
+        .with_context(|| format!("failed to write {}", pub_key.display()))?;
     Ok(())
 }
 
@@ -316,7 +372,21 @@ pub(crate) async fn ensure_local_ssh_server_exists(ssh_port: u16) -> anyhow::Res
 
 #[cfg(test)]
 mod tests {
+    use std::fs::{read_to_string, remove_file, write};
+
     use super::*;
+
+    #[tokio::test]
+    async fn secret_key_from_file_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("imported_key");
+        let key = SecretKey::generate();
+        write(&key_path, z32::encode(&key.to_bytes())).unwrap();
+
+        let loaded = secret_key_from_file(&key_path).await.unwrap();
+
+        assert_eq!(loaded.to_bytes(), key.to_bytes());
+    }
 
     #[test]
     fn decode_secret_key_round_trips() {
@@ -347,6 +417,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn write_identity_installs_the_supplied_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = SecretKey::generate();
+
+        write_identity(dir.path().to_path_buf(), &key)
+            .await
+            .unwrap();
+        let loaded = dot_ssh_secret_key(dir.path().to_path_buf()).await.unwrap();
+
+        assert_eq!(loaded.to_bytes(), key.to_bytes());
+        assert_eq!(
+            read_to_string(dir.path().join("pigeons_ed25519.pub")).unwrap(),
+            z32::encode(key.public().as_bytes())
+        );
+    }
+
+    #[tokio::test]
     async fn generated_key_is_reloaded_not_regenerated() {
         let dir = tempfile::tempdir().unwrap();
 
@@ -354,6 +441,43 @@ mod tests {
         let reloaded = dot_ssh_secret_key(dir.path().to_path_buf()).await.unwrap();
 
         assert_eq!(generated.to_bytes(), reloaded.to_bytes());
+    }
+
+    /// A missing public key file used to trigger a new key, overwriting the
+    /// secret key and silently changing the roost's endpoint ID.
+    #[tokio::test]
+    async fn missing_public_key_keeps_the_secret_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let generated = dot_ssh_secret_key(dir.path().to_path_buf()).await.unwrap();
+        remove_file(dir.path().join("pigeons_ed25519.pub")).unwrap();
+
+        let reloaded = dot_ssh_secret_key(dir.path().to_path_buf()).await.unwrap();
+
+        assert_eq!(generated.to_bytes(), reloaded.to_bytes());
+        assert_eq!(
+            read_to_string(dir.path().join("pigeons_ed25519.pub")).unwrap(),
+            z32::encode(generated.public().as_bytes())
+        );
+    }
+
+    #[tokio::test]
+    async fn mismatched_public_key_is_rewritten_from_the_secret_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let generated = dot_ssh_secret_key(dir.path().to_path_buf()).await.unwrap();
+        let other = SecretKey::generate();
+        write(
+            dir.path().join("pigeons_ed25519.pub"),
+            z32::encode(other.public().as_bytes()),
+        )
+        .unwrap();
+
+        let reloaded = dot_ssh_secret_key(dir.path().to_path_buf()).await.unwrap();
+
+        assert_eq!(generated.to_bytes(), reloaded.to_bytes());
+        assert_eq!(
+            read_to_string(dir.path().join("pigeons_ed25519.pub")).unwrap(),
+            z32::encode(generated.public().as_bytes())
+        );
     }
 
     /// The key is the roost's identity, so anyone who can read it can

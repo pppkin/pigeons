@@ -1,6 +1,6 @@
 use std::{
     io::{self, IsTerminal},
-    path::Path,
+    path::{Path, PathBuf},
     str::FromStr,
 };
 
@@ -9,7 +9,8 @@ use iroh::{EndpointId, RelayUrl};
 use iroh_pigeons::{
     Config, RoostConfig, ServiceParams, Tunnel, add_tunnel_host, home_ssh_dir, install_service,
     list_tunnel_hosts, publish_telemetry_choice_for_service, remove_tunnel_host,
-    resolve_binary_path, restart_service, service_endpoint_id, service_log, uninstall_service,
+    resolve_binary_path, restart_service, secret_key_from_file, service_endpoint_id, service_log,
+    uninstall_service,
 };
 use tokio::{
     fs,
@@ -78,6 +79,13 @@ pub enum ServiceCmd {
 
         #[arg(long, value_name = "URL", help = RELAY_URL_HELP, action = ArgAction::Append)]
         relay_url: Vec<String>,
+
+        /// Use a z32-encoded iroh secret key file as the service's roost identity
+        ///
+        /// The key is installed into the service account's identity location;
+        /// the service then keeps that address on every start.
+        #[arg(long, value_name = "PATH")]
+        secret_key: Option<PathBuf>,
     },
     /// Tear down the coop (uninstall system service)
     Uninstall,
@@ -98,6 +106,12 @@ pub struct RoostArgs {
     /// Use a throwaway identity instead of persisting keys
     #[arg(short, long, default_value_t = false)]
     pub ephemeral: bool,
+
+    /// Use a z32-encoded iroh secret key file as the roost identity
+    ///
+    /// Same format as ~/.ssh/pigeons_ed25519. Cannot be used with --ephemeral.
+    #[arg(long, value_name = "PATH", conflicts_with = "ephemeral")]
+    pub secret_key: Option<PathBuf>,
 
     #[arg(long, value_name = "URL", help = RELAY_URL_HELP, action = ArgAction::Append)]
     pub relay_url: Vec<String>,
@@ -262,11 +276,13 @@ async fn main() -> anyhow::Result<()> {
 
     match cli.cmd {
         Cmd::Roost(args) => {
-            let ssh_dir = home_ssh_dir()?;
-            let mut builder = if args.ephemeral {
-                Tunnel::builder_ephemeral().await?
-            } else {
-                Tunnel::builder_from_ssh_dir(ssh_dir).await?
+            let mut builder = match &args.secret_key {
+                Some(path) => {
+                    let secret_key = secret_key_from_file(path).await?;
+                    Tunnel::builder_with_secret_key(secret_key).await?
+                }
+                None if args.ephemeral => Tunnel::builder_ephemeral().await?,
+                None => Tunnel::builder_from_ssh_dir(home_ssh_dir()?).await?,
             };
             builder.roost = Some(RoostConfig {
                 ssh_port: args.ssh_port,
@@ -405,10 +421,16 @@ async fn main() -> anyhow::Result<()> {
                 ServiceCmd::Install {
                     ssh_port,
                     relay_url,
+                    secret_key,
                 } => {
-                    // Resolve and validate the binary path *before* elevating,
-                    // so the user sees any error in their own terminal.
+                    // Resolve and validate these *before* elevating, so the user
+                    // sees any error in their own terminal rather than in a
+                    // sudo/UAC prompt.
                     let binary_path = resolve_binary_path()?;
+                    let secret_key = match secret_key {
+                        Some(path) => Some(secret_key_from_file(&path).await?),
+                        None => None,
+                    };
 
                     if !self_runas::is_elevated() {
                         self_runas::admin()?;
@@ -419,6 +441,7 @@ async fn main() -> anyhow::Result<()> {
                         ssh_port,
                         relay_url,
                         binary_path,
+                        secret_key,
                     })
                     .await?;
                     println!("Pigeons service installed.");
@@ -472,7 +495,65 @@ async fn main() -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use clap::error::ErrorKind;
+
     use super::*;
+
+    #[test]
+    fn roost_accepts_an_explicit_secret_key() {
+        let cli =
+            Cli::try_parse_from(["pigeons", "roost", "--secret-key", "/tmp/roost-key"]).unwrap();
+
+        match cli.cmd {
+            Cmd::Roost(args) => {
+                assert_eq!(args.secret_key, Some(PathBuf::from("/tmp/roost-key")))
+            }
+            other => panic!("expected roost command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn service_install_accepts_an_explicit_secret_key() {
+        let cli = Cli::try_parse_from([
+            "pigeons",
+            "service",
+            "install",
+            "--ssh-port",
+            "2222",
+            "--secret-key",
+            "/tmp/service-key",
+        ])
+        .unwrap();
+
+        match cli.cmd {
+            Cmd::Service {
+                op:
+                    ServiceCmd::Install {
+                        ssh_port,
+                        secret_key,
+                        ..
+                    },
+            } => {
+                assert_eq!(ssh_port, 2222);
+                assert_eq!(secret_key, Some(PathBuf::from("/tmp/service-key")));
+            }
+            other => panic!("expected service install command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn roost_rejects_secret_key_with_ephemeral() {
+        let err = Cli::try_parse_from([
+            "pigeons",
+            "roost",
+            "--ephemeral",
+            "--secret-key",
+            "/tmp/roost-key",
+        ])
+        .unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+    }
 
     #[test]
     fn default_route_name_uses_id_prefix() {

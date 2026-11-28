@@ -136,15 +136,22 @@ pub struct Tunnel {
 
 impl Tunnel {
     pub async fn builder_ephemeral() -> Result<TunnelBuilder> {
-        let config = Config::load_or_default().await;
-        TunnelBuilder::new(SecretKey::generate(), config)
+        Self::builder_with_secret_key(SecretKey::generate()).await
     }
 
     pub async fn builder_from_ssh_dir(ssh_dir: PathBuf) -> Result<TunnelBuilder> {
         let secret_key = dot_ssh_secret_key(ssh_dir).await?;
+        Self::builder_with_secret_key(secret_key).await
+    }
+
+    /// Build a tunnel with an explicitly supplied identity.
+    ///
+    /// Used by `pigeons roost --secret-key` to let the roost's endpoint ID be
+    /// restored from a backed-up key instead of being tied to one machine's
+    /// `~/.ssh` directory.
+    pub async fn builder_with_secret_key(secret_key: SecretKey) -> Result<TunnelBuilder> {
         let config = Config::load_or_default().await;
-        let builder = TunnelBuilder::new(secret_key, config)?;
-        Ok(builder)
+        TunnelBuilder::new(secret_key, config)
     }
 
     pub async fn fly(&self, remote: EndpointId) -> Result<()> {
