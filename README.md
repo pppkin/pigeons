@@ -80,9 +80,10 @@ somewhere other than 22:
 ```
 
 To keep the same address across machines or after losing `~/.ssh`, back up the
-`pigeons_ed25519` file and pass it to `--secret-key`. The file holds a
-z32-encoded iroh secret key; the `.pub` file is optional and is regenerated from
-the private key:
+`pigeons_ed25519` file and pass it to `--secret-key`. The key file can be in any
+of three formats: raw 32 bytes (as used by raemote), a 64-character hex string,
+or z-base-32 text like `~/.ssh/pigeons_ed25519`. The `.pub` file is optional and
+is regenerated from the private key:
 
 ```bash
 > pigeons roost --secret-key /path/to/pigeons_ed25519
@@ -127,13 +128,13 @@ install time:
 > pigeons service install --secret-key /path/to/pigeons_ed25519
 ```
 
-The key must be a z32-encoded iroh secret key in the same format as
-`~/.ssh/pigeons_ed25519`. It is validated, then copied into the service
-account's identity location before the service starts, so the service reuses
-that address on every start. This differs from `roost --secret-key`, which
-reads the given path at runtime; here the path is only an installation source.
-Keep the original file private, since anyone holding it can impersonate the
-roost. Omitting `--secret-key` leaves an existing service identity untouched.
+The key accepts the same three formats as `roost --secret-key`: raw 32 bytes,
+hex, or z-base-32 text. It is validated, then copied into the service account's
+identity location before the service starts, so the service reuses that address
+on every start. This differs from `roost --secret-key`, which reads the given
+path at runtime; here the path is only an installation source. Keep the original
+file private, since anyone holding it can impersonate the roost. Omitting
+`--secret-key` leaves an existing service identity untouched.
 
 ### Rust Library
 

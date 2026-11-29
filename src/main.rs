@@ -80,10 +80,11 @@ pub enum ServiceCmd {
         #[arg(long, value_name = "URL", help = RELAY_URL_HELP, action = ArgAction::Append)]
         relay_url: Vec<String>,
 
-        /// Use a z32-encoded iroh secret key file as the service's roost identity
+        /// Use an iroh secret key file as the service's roost identity
         ///
-        /// The key is installed into the service account's identity location;
-        /// the service then keeps that address on every start.
+        /// Accepts raw 32-byte keys, hex, or z-base-32 text. The key is
+        /// installed into the service account's identity location; the service
+        /// then keeps that address on every start.
         #[arg(long, value_name = "PATH")]
         secret_key: Option<PathBuf>,
     },
@@ -107,9 +108,10 @@ pub struct RoostArgs {
     #[arg(short, long, default_value_t = false)]
     pub ephemeral: bool,
 
-    /// Use a z32-encoded iroh secret key file as the roost identity
+    /// Use an iroh secret key file as the roost identity
     ///
-    /// Same format as ~/.ssh/pigeons_ed25519. Cannot be used with --ephemeral.
+    /// Accepts raw 32-byte keys, hex, or z-base-32 text. Cannot be used with
+    /// --ephemeral.
     #[arg(long, value_name = "PATH", conflicts_with = "ephemeral")]
     pub secret_key: Option<PathBuf>,
 

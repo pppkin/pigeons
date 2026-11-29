@@ -58,11 +58,11 @@ pub async fn dot_ssh_secret_key(ssh_dir: PathBuf) -> anyhow::Result<SecretKey> {
     Ok(secret_key)
 }
 
-/// Read a z32-encoded iroh secret key from `path`.
+/// Read an iroh secret key from `path`.
 ///
-/// This is the same format as the `pigeons_ed25519` file managed by
-/// [`dot_ssh_secret_key`], so an existing identity can be imported or restored
-/// by pointing this at a copy of that file.
+/// Accepted formats, in order: 32 raw bytes (e.g. raemote's `secret.key`), a
+/// 64-character hex string, or a z-base-32 string like the `pigeons_ed25519`
+/// file managed by [`dot_ssh_secret_key`]. Surrounding whitespace is ignored.
 pub async fn secret_key_from_file(path: &Path) -> anyhow::Result<SecretKey> {
     let encoded = fs::read(path)
         .await
@@ -137,20 +137,52 @@ pub(crate) async fn write_identity(ssh_dir: PathBuf, secret_key: &SecretKey) -> 
     Ok(())
 }
 
-/// Decode a z32-encoded secret key.
+/// Decode a secret key from raw bytes, hex text, or z-base-32 text.
 ///
-/// The length is checked rather than assumed: a truncated or otherwise corrupt
-/// key file is a plausible on-disk state, and copying it into a fixed-size
-/// buffer would abort the process instead of reporting the bad file.
+/// A valid key is always exactly 32 bytes. The length is checked rather than
+/// assumed: a truncated or otherwise corrupt key file is a plausible on-disk
+/// state, and copying it into a fixed-size buffer would abort the process
+/// instead of reporting the bad file.
 fn decode_secret_key(encoded: &[u8]) -> anyhow::Result<SecretKey> {
-    let decoded = z32::decode(encoded).context("secret key is not valid z32")?;
-    let sk_bytes: [u8; SECRET_KEY_LENGTH] = decoded.as_slice().try_into().map_err(|_| {
-        anyhow::anyhow!(
-            "secret key is {} bytes, expected {SECRET_KEY_LENGTH}",
-            decoded.len()
-        )
-    })?;
-    Ok(SecretKey::from_bytes(&sk_bytes))
+    if encoded.len() == SECRET_KEY_LENGTH {
+        let sk_bytes: [u8; SECRET_KEY_LENGTH] =
+            encoded.try_into().expect("length was checked above");
+        return Ok(SecretKey::from_bytes(&sk_bytes));
+    }
+
+    let text = str::from_utf8(encoded)
+        .context("secret key is neither 32 raw bytes nor valid UTF-8 text")?
+        .trim();
+
+    if text.len() == SECRET_KEY_LENGTH * 2 && text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let mut sk_bytes = [0u8; SECRET_KEY_LENGTH];
+        for (chunk, out) in text.as_bytes().as_chunks::<2>().0.iter().zip(&mut sk_bytes) {
+            *out = (hex_value(chunk[0])? << 4) | hex_value(chunk[1])?;
+        }
+        return Ok(SecretKey::from_bytes(&sk_bytes));
+    }
+
+    if !text.is_empty() && text.bytes().all(|b| z32::ALPHABET.contains(&b)) {
+        let decoded = z32::decode(text.as_bytes()).context("secret key is not valid z-base32")?;
+        let sk_bytes: [u8; SECRET_KEY_LENGTH] = decoded.as_slice().try_into().map_err(|_| {
+            anyhow::anyhow!(
+                "secret key is {} bytes, expected {SECRET_KEY_LENGTH}",
+                decoded.len()
+            )
+        })?;
+        return Ok(SecretKey::from_bytes(&sk_bytes));
+    }
+
+    anyhow::bail!("secret key must be 32 raw bytes, 64 hex characters, or z-base-32 text")
+}
+
+fn hex_value(byte: u8) -> anyhow::Result<u8> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        b'A'..=b'F' => Ok(byte - b'A' + 10),
+        _ => anyhow::bail!("invalid hex digit '{byte}' in secret key"),
+    }
 }
 
 fn ssh_config_path() -> anyhow::Result<PathBuf> {
@@ -396,6 +428,40 @@ mod tests {
         let decoded = decode_secret_key(encoded.as_bytes()).unwrap();
 
         assert_eq!(decoded.to_bytes(), key.to_bytes());
+    }
+
+    #[test]
+    fn decode_secret_key_accepts_raw_bytes() {
+        let key = SecretKey::generate();
+        let decoded = decode_secret_key(&key.to_bytes()).unwrap();
+        assert_eq!(decoded.to_bytes(), key.to_bytes());
+    }
+
+    #[test]
+    fn decode_secret_key_accepts_hex() {
+        let key = SecretKey::generate();
+        let bytes = key.to_bytes();
+        let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+
+        assert_eq!(decode_secret_key(hex.as_bytes()).unwrap().to_bytes(), bytes);
+        assert_eq!(
+            decode_secret_key(hex.to_ascii_uppercase().as_bytes())
+                .unwrap()
+                .to_bytes(),
+            bytes
+        );
+    }
+
+    #[tokio::test]
+    async fn secret_key_from_file_accepts_raw_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("raw_key");
+        let key = SecretKey::generate();
+        write(&key_path, key.to_bytes()).unwrap();
+
+        let loaded = secret_key_from_file(&key_path).await.unwrap();
+
+        assert_eq!(loaded.to_bytes(), key.to_bytes());
     }
 
     /// Regression: a short key used to be copied into a fixed-size buffer,
